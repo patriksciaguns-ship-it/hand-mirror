@@ -1,0 +1,1962 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Hand Mirror</title>
+
+<!-- MediaPipe Hands + drawing helpers, straight from the official CDN. No bundler, no npm. -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" onerror="window.__mpFailed=true"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" onerror="window.__mpFailed=true"></script>
+
+<!-- Three.js only ships ES modules now, so map the bare specifiers to the CDN.
+     Pinned: unlike MediaPipe's frozen package, three changes its API between releases. -->
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<style>
+  :root {
+    --bg: #0a0a0b;
+    --panel: #101012;
+    --border: #202024;
+    --border-hi: #31313a;
+    --text: #e9e9ee;
+    --muted: #8b8b96;
+    --dim: #56565f;
+    --ok: #5eead4;
+    --bad: #f87171;
+    --radius: 12px;
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body {
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 32px 20px 48px;
+    gap: 18px;
+  }
+
+  header {
+    width: 100%;
+    max-width: 960px;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  h1 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+
+  .hint {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--dim);
+  }
+
+  /* --- stage: the 3D view, with the camera as picture-in-picture --- */
+  .stage {
+    position: relative;
+    width: 100%;
+    max-width: 960px;
+    aspect-ratio: 16 / 10;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow: hidden;
+  }
+
+  #scene {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    touch-action: none;
+    cursor: grab;
+  }
+  #scene:active { cursor: grabbing; }
+
+  .pip {
+    position: absolute;
+    right: 12px;
+    bottom: 12px;
+    width: 26%;
+    min-width: 120px;
+    aspect-ratio: 4 / 3;
+    background: #000;
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    overflow: hidden;
+    z-index: 2;
+  }
+  .pip[hidden] { display: none; }
+
+  #video, #overlay {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+  }
+
+  /* Mirror only the video — landmarks are mirrored in JS and drawn in screen space. */
+  #video {
+    object-fit: cover;
+    transform: scaleX(-1);
+    opacity: 0.85;
+  }
+
+  #overlay { pointer-events: none; }
+
+  .badge {
+    position: absolute;
+    top: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 2;
+    padding: 6px 14px;
+    font-size: 12px;
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+    color: var(--muted);
+    background: rgba(16, 16, 18, 0.85);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    pointer-events: none;
+  }
+  .badge[hidden] { display: none; }
+
+  /* --- play mode: rock paper scissors against the 3D / robot hand --- */
+  .game {
+    position: absolute;
+    inset: 0;
+    z-index: 3;
+    pointer-events: none;
+  }
+  .game[hidden] { display: none; }
+  .game .score {
+    position: absolute;
+    top: 14px;
+    left: 16px;
+    display: flex;
+    gap: 18px;
+  }
+  .game .stat { display: flex; flex-direction: column; gap: 2px; }
+  .game .stat .n { font-size: 19px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1; }
+  .game .stat .k { font-size: 10px; letter-spacing: 0.09em; text-transform: uppercase; color: var(--dim); }
+  .game .stat.robot .n { color: var(--bad); }
+  .game .stat.you .n { color: #4ade80; }
+  .game .stat.tie .n { color: #fbbf24; }
+  .game .seeing {
+    position: absolute;
+    top: 14px;
+    right: 16px;
+    padding: 6px 12px;
+    font-size: 12px;
+    color: var(--muted);
+    background: rgba(16, 16, 18, 0.85);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+  }
+  .game .seeing b { color: var(--text); font-weight: 600; }
+  .game .callout {
+    position: absolute;
+    top: 13%;
+    left: 16px;
+    right: 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    text-align: center;
+  }
+  .game .word {
+    font-size: clamp(30px, 7vw, 60px);
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1;
+    text-shadow: 0 4px 30px rgba(0, 0, 0, 0.85);
+  }
+  .game .word.robot { color: var(--bad); }
+  .game .word.you { color: #4ade80; }
+  .game .word.tie { color: #fbbf24; }
+  .game .note {
+    max-width: 420px;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--muted);
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.9);
+  }
+
+  .stage-msg {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 32px;
+    text-align: center;
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--muted);
+    background: rgba(10, 10, 11, 0.86);
+    z-index: 6;
+  }
+  .stage-msg[hidden] { display: none; }
+  .stage-msg .inner { max-width: 460px; }
+  .stage-msg strong {
+    display: block;
+    margin-bottom: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .stage-msg.error { background: rgba(10, 10, 11, 0.94); }
+  .stage-msg.error strong { color: var(--bad); }
+  .stage-msg code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    color: var(--text);
+    background: #17171b;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 1px 5px;
+  }
+
+  /* --- live tracking readout --- */
+  .readout {
+    width: 100%;
+    max-width: 960px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--muted);
+    letter-spacing: 0.02em;
+  }
+  .readout .dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: var(--dim); flex: none;
+    transition: background 0.15s ease;
+  }
+  .readout .dot.on { background: var(--ok); }
+  .readout .now { color: var(--text); font-weight: 600; }
+  .readout .spacer { flex: 1 1 auto; }
+  .readout .fps { font-variant-numeric: tabular-nums; color: var(--dim); }
+
+  /* --- controls --- */
+  .panel {
+    width: 100%;
+    max-width: 960px;
+    display: flex;
+    align-items: center;
+    gap: 12px 22px;
+    flex-wrap: wrap;
+    padding: 14px 16px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+  }
+  .panel .spacer { flex: 1 1 auto; }
+
+  .field {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    font-size: 12px;
+    color: var(--muted);
+    cursor: pointer;
+    user-select: none;
+  }
+  input[type="range"] { width: 110px; accent-color: var(--ok); cursor: pointer; }
+  input[type="checkbox"] { margin: 0; accent-color: var(--ok); cursor: pointer; }
+
+  button {
+    font: inherit;
+    font-size: 12px;
+    letter-spacing: 0.02em;
+    color: var(--text);
+    background: transparent;
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    padding: 8px 16px;
+    cursor: pointer;
+    transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+  }
+  button:hover:not(:disabled) { border-color: #4a4a55; background: #17171b; }
+  button:focus-visible { outline: 1px solid var(--muted); outline-offset: 2px; }
+  button:disabled { color: var(--dim); border-color: var(--border); cursor: default; }
+  button.primary {
+    color: #0a0a0b;
+    background: var(--text);
+    border-color: var(--text);
+    font-weight: 600;
+  }
+  button.primary:hover:not(:disabled) { background: #fff; border-color: #fff; }
+  button.primary:disabled { color: var(--dim); background: transparent; border-color: var(--border); }
+
+  select {
+    font: inherit;
+    font-size: 12px;
+    color: var(--text);
+    background: var(--panel);
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    padding: 6px 8px;
+    cursor: pointer;
+  }
+
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    color: var(--text);
+    background: #17171b;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 1px 5px;
+  }
+
+  /* --- robot hand --- */
+  .panel.robot {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 14px;
+  }
+  .robot-head {
+    display: flex;
+    align-items: center;
+    gap: 10px 14px;
+    flex-wrap: wrap;
+  }
+  .robot-head h2 {
+    margin: 0;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .robot-head .spacer { flex: 1 1 auto; }
+  .robot-status { font-size: 12px; color: var(--dim); }
+  .robot-status.ok { color: var(--ok); }
+  .robot-status.bad { color: var(--bad); }
+
+  .servos {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .servo {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    padding: 10px 6px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .servo .name {
+    font-size: 10px;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--dim);
+  }
+  .servo svg { width: 64px; height: 36px; display: block; }
+  .servo .track { fill: none; stroke: var(--border-hi); stroke-width: 5; stroke-linecap: round; }
+  .servo .fill { fill: none; stroke: var(--ok); stroke-width: 5; stroke-linecap: round; }
+  .servo .deg {
+    font-size: 17px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+  }
+  .servo .curl { font-size: 10.5px; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .servo .cal {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 4px 8px;
+    font-size: 10px;
+    color: var(--dim);
+  }
+  .servo .cal label { display: flex; align-items: center; gap: 4px; }
+  .servo input[type="number"] {
+    width: 46px;
+    font: inherit;
+    font-size: 11px;
+    color: var(--text);
+    background: transparent;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 3px 4px;
+    text-align: center;
+  }
+  .robot-hint { margin: 0; font-size: 11.5px; color: var(--dim); line-height: 1.6; }
+
+  @media (max-width: 560px) {
+    .servos { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+
+  .seg {
+    display: inline-flex;
+    border: 1px solid var(--border-hi);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .seg button {
+    border: 0;
+    border-radius: 0;
+    padding: 7px 13px;
+  }
+  .seg button + button { border-left: 1px solid var(--border-hi); }
+  .seg button.on,
+  .seg button.on:hover {
+    color: #0a0a0b;
+    background: var(--text);
+    font-weight: 600;
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Hand Mirror</h1>
+  <p class="hint">Hold your hand up to the camera &middot; drag to orbit, scroll to zoom</p>
+</header>
+
+<div class="stage" id="stage">
+  <canvas id="scene"></canvas>
+
+  <div class="pip" id="pip">
+    <video id="video" playsinline muted autoplay></video>
+    <canvas id="overlay"></canvas>
+  </div>
+
+  <div class="badge" id="waitBadge" hidden>Show your hand to the camera</div>
+
+  <div class="game" id="game" hidden>
+    <div class="score">
+      <div class="stat robot"><span class="n" id="scoreRobot">0</span><span class="k">Robot</span></div>
+      <div class="stat you"><span class="n" id="scoreYou">0</span><span class="k">You</span></div>
+      <div class="stat tie"><span class="n" id="scoreTies">0</span><span class="k">Ties</span></div>
+    </div>
+    <div class="seeing">Seeing: <b id="seeing">no hand</b></div>
+    <div class="callout">
+      <div class="word" id="gameWord">Ready?</div>
+      <div class="note" id="gameNote"></div>
+    </div>
+  </div>
+
+  <div class="stage-msg" id="stageMsg">
+    <div class="inner"><strong>Starting up</strong><span id="stageMsgText">Loading the 3D engine&hellip;</span></div>
+  </div>
+</div>
+
+<div class="readout">
+  <span class="dot" id="handDot"></span>
+  <span class="now" id="statusNow">Starting</span>
+  <span class="spacer"></span>
+  <span class="fps" id="fps"></span>
+</div>
+
+<div class="panel">
+  <div class="seg" id="modeSeg">
+    <button data-mode="mirror" class="on">Mirror</button>
+    <button data-mode="play">Play RPS</button>
+  </div>
+  <div class="seg" id="styleSeg">
+    <button data-style="skin" class="on">Skin</button>
+    <button data-style="chrome">Chrome</button>
+    <button data-style="neon">Neon</button>
+  </div>
+  <label class="field">Smoothing <input type="range" id="smoothing" min="0" max="100" value="45" /></label>
+  <label class="field"><input type="checkbox" id="follow" checked /> Follow position</label>
+  <label class="field"><input type="checkbox" id="twoHands" checked /> Two hands</label>
+  <label class="field"><input type="checkbox" id="showCam" checked /> Camera</label>
+  <span class="spacer"></span>
+  <button id="resetScore" hidden>Reset score</button>
+  <button id="playBtn" class="primary" hidden>Play</button>
+  <button id="resetView">Reset view</button>
+</div>
+
+<div class="panel robot">
+  <div class="robot-head">
+    <h2>Robot hand</h2>
+    <span class="robot-status" id="robotStatus">Not connected &middot; preview only</span>
+    <span class="spacer"></span>
+    <label class="field">Copy
+      <select id="robotSource">
+        <option value="any">any hand</option>
+        <option value="right">right hand</option>
+        <option value="left">left hand</option>
+      </select>
+    </label>
+    <button id="testOpen">Test open</button>
+    <button id="testFist">Test fist</button>
+    <button id="robotConnect" class="primary">Connect</button>
+  </div>
+  <div class="servos" id="servos"></div>
+  <p class="robot-hint">
+    Upload <code>robot-hand/robot-hand.ino</code> to an Arduino, plug it in by USB, then press Connect.
+    The dials show the servo angles being sent (0&ndash;180&deg;). If a finger moves the wrong way, swap its open and closed numbers.
+  </p>
+</div>
+
+<script type="module">
+const CDN = 'https://cdn.jsdelivr.net/npm/@mediapipe/hands/';
+
+const VIDEO_TIMEOUT_MS = 10000;
+const MODEL_SLOW_MS = 6000;
+const MODEL_TIMEOUT_MS = 45000;
+
+// MediaPipe's world landmarks are in metres. A real hand is ~0.19 m long, so
+// x10 makes it about two scene units tall.
+const S = 10;
+
+const LOST_MS = 250;     // hide a 3D hand this long after tracking last saw it
+const IDLE_MS = 900;     // no hands at all for this long -> show the resting hand
+const MAX_JUMP = 0.3;    // farther than this (in image widths) from a slot's last spot = a different hand
+const FOLLOW_X = 4.6;    // scene units the 3D hand travels across the full camera width
+const FOLLOW_Y = 2.6;
+const FLOOR_Y = -2.7;
+
+// One-euro filter: heavy smoothing while the hand is still (kills jitter),
+// light smoothing while it moves fast (kills lag).
+const EURO_BETA = 0.5;
+const EURO_D_CUTOFF = 1.0;
+
+// Landmark chains, base to tip: thumb, index, middle, ring, pinky.
+const FINGERS = [
+  [1, 2, 3, 4],
+  [5, 6, 7, 8],
+  [9, 10, 11, 12],
+  [13, 14, 15, 16],
+  [17, 18, 19, 20]
+];
+// Finger radius in metres at each joint of each chain. The thumb's thick
+// metacarpal stands in for the fleshy pad at its base.
+const FINGER_RADII = [
+  [0.0135, 0.0118, 0.0102, 0.0090],
+  [0.0105, 0.0094, 0.0084, 0.0075],
+  [0.0108, 0.0097, 0.0087, 0.0077],
+  [0.0102, 0.0091, 0.0082, 0.0073],
+  [0.0090, 0.0080, 0.0072, 0.0065]
+];
+const PALM_HALF = 0.011;                     // half the palm's thickness
+const PALM_RING = [0, 1, 5, 9, 13, 17];      // the palm's outline, wrist first
+const PALM_CENTER = [0, 5, 9, 13, 17];       // averaged to place the hand in the frame
+const WRIST_R = [0.026, 0.018, 0.0175];      // ellipsoid: across, along the arm, through the palm
+const FOREARM = { len: 0.08, across: 0.0235, depth: 0.017 };
+
+// A relaxed open hand, palm to the camera, in three.js axes (metres, y up).
+// Shown while no hand is tracked.
+const REST = [
+  [0.000, -0.070, -0.004],
+  [-0.026, -0.052, 0.006], [-0.045, -0.032, 0.016], [-0.060, -0.011, 0.022], [-0.071, 0.009, 0.026],
+  [-0.024, 0.018, 0.000], [-0.029, 0.057, 0.004], [-0.031, 0.080, 0.009], [-0.032, 0.099, 0.014],
+  [-0.004, 0.022, 0.000], [-0.005, 0.065, 0.004], [-0.006, 0.091, 0.009], [-0.007, 0.112, 0.014],
+  [0.015, 0.018, 0.000], [0.019, 0.057, 0.004], [0.022, 0.081, 0.009], [0.024, 0.101, 0.013],
+  [0.032, 0.008, 0.000], [0.040, 0.037, 0.004], [0.045, 0.055, 0.008], [0.049, 0.072, 0.012]
+];
+const REST_POSE = new Float32Array(63);
+REST.forEach(function (p, i) {
+  REST_POSE[i * 3] = p[0] * S;
+  REST_POSE[i * 3 + 1] = (p[1] - 0.02) * S;   // centre it vertically
+  REST_POSE[i * 3 + 2] = p[2] * S;
+});
+
+const STYLES = {
+  skin: {
+    body: { color: '#e2b59c', metalness: 0, roughness: 0.5, clearcoat: 0.15, clearcoatRoughness: 0.5,
+            sheen: 0.6, sheenColor: '#ffc4b0', emissive: '#000000', emissiveIntensity: 0, envMapIntensity: 0.7 },
+    nail: { color: '#f4d6cc', metalness: 0, roughness: 0.25, clearcoat: 0.8, clearcoatRoughness: 0.2,
+            sheen: 0, sheenColor: '#000000', emissive: '#000000', emissiveIntensity: 0, envMapIntensity: 0.9 }
+  },
+  chrome: {
+    body: { color: '#d9dce3', metalness: 1, roughness: 0.16, clearcoat: 0, clearcoatRoughness: 0,
+            sheen: 0, sheenColor: '#000000', emissive: '#000000', emissiveIntensity: 0, envMapIntensity: 1.2 },
+    nail: { color: '#eef0f5', metalness: 1, roughness: 0.05, clearcoat: 0, clearcoatRoughness: 0,
+            sheen: 0, sheenColor: '#000000', emissive: '#000000', emissiveIntensity: 0, envMapIntensity: 1.3 }
+  },
+  neon: {
+    body: { color: '#0b1514', metalness: 0.3, roughness: 0.25, clearcoat: 0.8, clearcoatRoughness: 0.2,
+            sheen: 0, sheenColor: '#000000', emissive: '#5eead4', emissiveIntensity: 0.28, envMapIntensity: 0.8 },
+    nail: { color: '#0b1514', metalness: 0.3, roughness: 0.2, clearcoat: 0.8, clearcoatRoughness: 0.2,
+            sheen: 0, sheenColor: '#000000', emissive: '#5eead4', emissiveIntensity: 1.2, envMapIntensity: 0.8 }
+  }
+};
+
+const stage = document.getElementById('stage');
+const sceneCanvas = document.getElementById('scene');
+const pip = document.getElementById('pip');
+const video = document.getElementById('video');
+const overlay = document.getElementById('overlay');
+const octx = overlay.getContext('2d');
+const waitBadge = document.getElementById('waitBadge');
+const stageMsg = document.getElementById('stageMsg');
+const stageMsgText = document.getElementById('stageMsgText');
+const handDot = document.getElementById('handDot');
+const statusNow = document.getElementById('statusNow');
+const fpsEl = document.getElementById('fps');
+const styleButtons = document.querySelectorAll('#styleSeg button');
+const smoothingEl = document.getElementById('smoothing');
+const followEl = document.getElementById('follow');
+const twoHandsEl = document.getElementById('twoHands');
+const showCamEl = document.getElementById('showCam');
+const resetViewBtn = document.getElementById('resetView');
+const robotStatusEl = document.getElementById('robotStatus');
+const robotSourceEl = document.getElementById('robotSource');
+const robotConnectBtn = document.getElementById('robotConnect');
+const testOpenBtn = document.getElementById('testOpen');
+const testFistBtn = document.getElementById('testFist');
+const servosEl = document.getElementById('servos');
+const modeButtons = document.querySelectorAll('#modeSeg button');
+const gameEl = document.getElementById('game');
+const gameWordEl = document.getElementById('gameWord');
+const gameNoteEl = document.getElementById('gameNote');
+const seeingEl = document.getElementById('seeing');
+const scoreRobotEl = document.getElementById('scoreRobot');
+const scoreYouEl = document.getElementById('scoreYou');
+const scoreTiesEl = document.getElementById('scoreTies');
+const playBtn = document.getElementById('playBtn');
+const resetScoreBtn = document.getElementById('resetScore');
+
+let stream = null;
+let hands = null;
+let busy = false;
+let gotResults = false;
+let fatal = false;
+const timers = [];
+
+// --- helpers -----------------------------------------------------------
+
+function showMessage(title, text) {
+  stageMsg.hidden = false;
+  stageMsg.classList.remove('error');
+  stageMsg.querySelector('strong').textContent = title;
+  stageMsgText.innerHTML = text;
+}
+
+function failHard(title, text) {
+  fatal = true;
+  timers.forEach(clearTimeout);
+  stageMsg.hidden = false;
+  stageMsg.classList.add('error');
+  stageMsg.querySelector('strong').textContent = title;
+  stageMsgText.innerHTML = text;
+  statusNow.textContent = 'Stopped';
+  handDot.className = 'dot';
+}
+
+function later(fn, ms) { timers.push(setTimeout(fn, ms)); }
+
+function smoothingCutoff() {
+  // Slider 0..100 -> minimum cutoff 12 Hz (barely smoothed) .. 0.4 Hz (very smooth).
+  return 12 * Math.pow(0.4 / 12, Number(smoothingEl.value) / 100);
+}
+
+function euroAlpha(dt, cutoff) {
+  const tau = 1 / (2 * Math.PI * cutoff);
+  return 1 / (1 + tau / dt);
+}
+
+class EuroFilter {
+  constructor(n) {
+    this.x = new Float32Array(n);
+    this.dx = new Float32Array(n);
+    this.t = -1;
+  }
+  reset() { this.t = -1; }
+  apply(values, t, minCutoff) {
+    if (this.t < 0) {
+      this.x.set(values);
+      this.dx.fill(0);
+      this.t = t;
+      return;
+    }
+    const dt = Math.max(0.001, (t - this.t) / 1000);
+    this.t = t;
+    const ad = euroAlpha(dt, EURO_D_CUTOFF);
+    for (let i = 0; i < values.length; i++) {
+      this.dx[i] += ad * ((values[i] - this.x[i]) / dt - this.dx[i]);
+      const a = euroAlpha(dt, minCutoff + EURO_BETA * Math.abs(this.dx[i]));
+      this.x[i] += a * (values[i] - this.x[i]);
+    }
+  }
+}
+
+// --- boot --------------------------------------------------------------
+
+async function main() {
+  let THREE, OrbitControls, RoomEnvironment;
+  try {
+    THREE = await import('three');
+    ({ OrbitControls } = await import('three/addons/controls/OrbitControls.js'));
+    ({ RoomEnvironment } = await import('three/addons/environments/RoomEnvironment.js'));
+  } catch (err) {
+    console.error('Three.js failed to load', err);
+    failHard('3D engine failed to load',
+      'Three.js could not be fetched from the CDN. Check your network connection (or any content blocker) and reload.');
+    return;
+  }
+
+  let renderer;
+  try {
+    renderer = new THREE.WebGLRenderer({ canvas: sceneCanvas, antialias: true });
+  } catch (err) {
+    console.error('WebGL unavailable', err);
+    failHard('WebGL unavailable',
+      'This browser could not create a 3D context. Make sure hardware acceleration is enabled in Chrome&rsquo;s settings, then reload.');
+    return;
+  }
+
+  // --- scene -----------------------------------------------------------
+
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color('#0a0a0b');
+  scene.fog = new THREE.Fog('#0a0a0b', 10, 20);
+
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  scene.environment = pmrem.fromScene(new RoomEnvironment(renderer), 0.04).texture;
+
+  const camera = new THREE.PerspectiveCamera(38, 16 / 10, 0.1, 100);
+  camera.position.set(0, 0.8, 6.3);
+
+  const controls = new OrbitControls(camera, sceneCanvas);
+  controls.target.set(0, -0.15, 0);
+  controls.enableDamping = true;
+  controls.minDistance = 2.5;
+  controls.maxDistance = 16;
+  controls.maxPolarAngle = Math.PI / 2 + 0.25;
+  controls.update();
+  controls.saveState();
+
+  scene.add(new THREE.HemisphereLight('#ffffff', '#202024', 0.6));
+
+  const key = new THREE.DirectionalLight('#ffffff', 1.6);
+  key.position.set(3, 6, 5);
+  key.castShadow = true;
+  key.shadow.mapSize.set(1024, 1024);
+  key.shadow.camera.left = -5;
+  key.shadow.camera.right = 5;
+  key.shadow.camera.top = 5;
+  key.shadow.camera.bottom = -5;
+  key.shadow.camera.near = 1;
+  key.shadow.camera.far = 20;
+  key.shadow.bias = -0.0005;
+  key.shadow.normalBias = 0.02;
+  scene.add(key);
+
+  const rim = new THREE.DirectionalLight('#5eead4', 0.8);
+  rim.position.set(-4, 2, -5);
+  scene.add(rim);
+
+  const grid = new THREE.GridHelper(24, 48, '#2a2a31', '#17171b');
+  grid.position.y = FLOOR_Y;
+  scene.add(grid);
+
+  const shadowCatcher = new THREE.Mesh(
+    new THREE.PlaneGeometry(24, 24),
+    new THREE.ShadowMaterial({ opacity: 0.4 })
+  );
+  shadowCatcher.rotation.x = -Math.PI / 2;
+  shadowCatcher.position.y = FLOOR_Y + 0.001;
+  shadowCatcher.receiveShadow = true;
+  scene.add(shadowCatcher);
+
+  // --- materials (shared by both hands; a style switch edits them in place)
+
+  // DoubleSide so the palm slab lights correctly whichever way its triangles
+  // wind -- that flips between left and right hands.
+  const bodyMat = new THREE.MeshPhysicalMaterial({ side: THREE.DoubleSide });
+  const nailMat = new THREE.MeshPhysicalMaterial();
+
+  function applyStyle(name) {
+    const style = STYLES[name] || STYLES.skin;
+    [[bodyMat, style.body], [nailMat, style.nail]].forEach(function (pair) {
+      const mat = pair[0], s = pair[1];
+      mat.color.set(s.color);
+      mat.metalness = s.metalness;
+      mat.roughness = s.roughness;
+      mat.clearcoat = s.clearcoat;
+      mat.clearcoatRoughness = s.clearcoatRoughness;
+      mat.sheen = s.sheen;
+      mat.sheenColor.set(s.sheenColor);
+      mat.sheenRoughness = 0.6;
+      mat.emissive.set(s.emissive);
+      mat.emissiveIntensity = s.emissiveIntensity;
+      mat.envMapIntensity = s.envMapIntensity;
+    });
+    styleButtons.forEach(function (b) { b.classList.toggle('on', b.dataset.style === name); });
+  }
+
+  // --- hand geometry ---------------------------------------------------
+
+  const sphereGeo = new THREE.SphereGeometry(1, 24, 16);
+  const palmEdgeGeo = new THREE.CylinderGeometry(PALM_HALF * S, PALM_HALF * S, 1, 16, 1, true);
+  const forearmGeo = new THREE.CylinderGeometry(1.12, 1, 1, 28, 1, false);   // wider toward the elbow
+  // One tapered tube per finger bone; +y runs from the base joint to the tip joint.
+  const boneGeos = FINGER_RADII.map(function (r) {
+    return [0, 1, 2].map(function (k) {
+      return new THREE.CylinderGeometry(r[k + 1] * S, r[k] * S, 1, 20, 1, true);
+    });
+  });
+
+  const UP = new THREE.Vector3(0, 1, 0);
+  const _a = new THREE.Vector3();
+  const _b = new THREE.Vector3();
+  const _c = new THREE.Vector3();
+  const _n = new THREE.Vector3();
+  const _side = new THREE.Vector3();
+  const _along = new THREE.Vector3();
+  const _x = new THREE.Vector3();
+  const _y = new THREE.Vector3();
+  const _z = new THREE.Vector3();
+  const _dorsal = new THREE.Vector3();
+  const _m = new THREE.Matrix4();
+
+  function partMesh(geo, mat) {
+    const m = new THREE.Mesh(geo, mat);
+    m.castShadow = true;
+    return m;
+  }
+
+  // Stretch a unit-height tube between two points.
+  function placeTube(mesh, a, b) {
+    _along.subVectors(b, a);
+    const len = _along.length();
+    if (len < 1e-6) { mesh.visible = false; return; }
+    mesh.visible = true;
+    mesh.position.addVectors(a, b).multiplyScalar(0.5);
+    mesh.quaternion.setFromUnitVectors(UP, _along.divideScalar(len));
+    mesh.scale.set(1, len, 1);
+  }
+
+  // Orient a mesh so its local axes line up with x, y, z (a right-handed basis).
+  function placeBasis(mesh, pos, x, y, z, sx, sy, sz) {
+    _m.makeBasis(x, y, z);
+    mesh.position.copy(pos);
+    mesh.quaternion.setFromRotationMatrix(_m);
+    mesh.scale.set(sx, sy, sz);
+  }
+
+  // A hand built from primitives and placed directly on the 21 landmarks, so
+  // it can never disagree with the tracker: no rig, no inverse kinematics.
+  class HandModel {
+    constructor() {
+      this.group = new THREE.Group();
+      this.group.visible = false;
+      this.p = Array.from({ length: 21 }, function () { return new THREE.Vector3(); });
+
+      // Joint spheres. The wrist (0) is an ellipsoid that is oriented per frame.
+      const jointR = new Array(21).fill(PALM_HALF);
+      FINGERS.forEach(function (chain, f) {
+        chain.forEach(function (j, k) { jointR[j] = FINGER_RADII[f][k]; });
+      });
+      [5, 9, 13, 17].forEach(function (j) { jointR[j] = Math.max(jointR[j], PALM_HALF); });
+      this.joints = jointR.map((r, i) => {
+        const m = partMesh(sphereGeo, bodyMat);
+        if (i > 0) m.scale.setScalar(r * S);
+        this.group.add(m);
+        return m;
+      });
+
+      this.tubes = [];
+      FINGERS.forEach((chain, f) => {
+        for (let k = 0; k < 3; k++) {
+          this.tubes.push({ mesh: partMesh(boneGeos[f][k], bodyMat), a: chain[k], b: chain[k + 1] });
+        }
+      });
+      // Rounded rim around the palm slab.
+      PALM_RING.forEach((j, i) => {
+        this.tubes.push({ mesh: partMesh(palmEdgeGeo, bodyMat), a: j, b: PALM_RING[(i + 1) % PALM_RING.length] });
+      });
+      this.tubes.forEach((t) => this.group.add(t.mesh));
+
+      // Palm slab: a fan over the palm outline, offset to both faces.
+      // Vertices: top centre, top ring, bottom centre, bottom ring.
+      const n = PALM_RING.length;
+      const index = [];
+      for (let i = 0; i < n; i++) {
+        const j = (i + 1) % n;
+        index.push(0, 1 + i, 1 + j);
+        index.push(n + 1, n + 2 + j, n + 2 + i);
+      }
+      const palmGeo = new THREE.BufferGeometry();
+      this.palmPos = new THREE.BufferAttribute(new Float32Array((n + 1) * 2 * 3), 3);
+      this.palmPos.setUsage(THREE.DynamicDrawUsage);
+      palmGeo.setAttribute('position', this.palmPos);
+      palmGeo.setIndex(index);
+      this.palm = partMesh(palmGeo, bodyMat);
+      this.palm.frustumCulled = false;   // its bounds change every frame
+      this.group.add(this.palm);
+
+      this.forearm = partMesh(forearmGeo, bodyMat);
+      this.group.add(this.forearm);
+
+      this.nails = FINGERS.map(() => {
+        const m = partMesh(sphereGeo, nailMat);
+        this.group.add(m);
+        return m;
+      });
+    }
+
+    // pose: 63 floats (scene units, three.js axes). isLeft: the chirality of
+    // the hand as displayed, which decides which side is the back (for nails).
+    update(pose, ox, oy, isLeft) {
+      const p = this.p;
+      for (let i = 0; i < 21; i++) p[i].set(pose[i * 3] + ox, pose[i * 3 + 1] + oy, pose[i * 3 + 2]);
+
+      for (let i = 1; i < 21; i++) this.joints[i].position.copy(p[i]);
+      for (const t of this.tubes) placeTube(t.mesh, p[t.a], p[t.b]);
+
+      // Palm normal. For a left hand it points out of the back of the hand.
+      _n.crossVectors(_a.subVectors(p[5], p[0]), _b.subVectors(p[17], p[0]));
+      if (_n.lengthSq() < 1e-12) _n.set(0, 0, 1);
+      _n.normalize();
+
+      // Palm slab.
+      const n = PALM_RING.length, h = PALM_HALF * S, arr = this.palmPos.array;
+      _c.set(0, 0, 0);
+      for (const j of PALM_RING) _c.add(p[j]);
+      _c.divideScalar(n);
+      for (let side = 0; side < 2; side++) {
+        const off = side === 0 ? h : -h, base = side * (n + 1) * 3;
+        arr[base] = _c.x + _n.x * off;
+        arr[base + 1] = _c.y + _n.y * off;
+        arr[base + 2] = _c.z + _n.z * off;
+        for (let i = 0; i < n; i++) {
+          const q = p[PALM_RING[i]], o = base + (i + 1) * 3;
+          arr[o] = q.x + _n.x * off;
+          arr[o + 1] = q.y + _n.y * off;
+          arr[o + 2] = q.z + _n.z * off;
+        }
+      }
+      this.palmPos.needsUpdate = true;
+      this.palm.geometry.computeVertexNormals();
+
+      // Wrist + forearm share a frame: y toward the elbow, x across the wrist.
+      _y.subVectors(p[0], p[9]).normalize();
+      _side.subVectors(p[17], p[5]);
+      _x.copy(_side).addScaledVector(_y, -_side.dot(_y));
+      if (_x.lengthSq() < 1e-12) _x.set(1, 0, 0);
+      _x.normalize();
+      _z.crossVectors(_x, _y);
+      placeBasis(this.joints[0], p[0], _x, _y, _z, WRIST_R[0] * S, WRIST_R[1] * S, WRIST_R[2] * S);
+      _a.copy(p[0]).addScaledVector(_y, FOREARM.len * S / 2);
+      placeBasis(this.forearm, _a, _x, _y, _z, FOREARM.across * S, FOREARM.len * S, FOREARM.depth * S);
+
+      // Nails. Fingers flex about the across-the-knuckles axis, so the back of
+      // each fingertip is that axis crossed with the tip's direction; k picks
+      // the sign that matches the back of the hand when the finger is straight.
+      _dorsal.copy(_n).multiplyScalar(isLeft ? 1 : -1);
+      _side.normalize();
+      _a.subVectors(p[9], p[0]).normalize();
+      const k = _b.crossVectors(_a, _side).dot(_dorsal) >= 0 ? 1 : -1;
+
+      FINGERS.forEach((chain, f) => {
+        const dip = p[chain[2]], tip = p[chain[3]], nail = this.nails[f];
+        _y.subVectors(tip, dip);
+        const segLen = _y.length();
+        if (segLen < 1e-6) { nail.visible = false; return; }
+        nail.visible = true;
+        _y.divideScalar(segLen);
+        if (f === 0) {
+          // The thumb is rotated ~90 degrees from the fingers: its nail faces
+          // half backwards, half away from the index finger.
+          _z.copy(_dorsal).multiplyScalar(0.6).addScaledVector(_side, -0.8);
+        } else {
+          _z.crossVectors(_y, _side).multiplyScalar(k);
+        }
+        _z.addScaledVector(_y, -_z.dot(_y));
+        if (_z.lengthSq() < 1e-8) _z.copy(_dorsal).addScaledVector(_y, -_dorsal.dot(_y));
+        _z.normalize();
+        _x.crossVectors(_y, _z);
+        const r = FINGER_RADII[f][3] * S;
+        _a.copy(dip).lerp(tip, 0.6).addScaledVector(_z, r * 0.8);
+        placeBasis(nail, _a, _x, _y, _z, r * 0.78, segLen * 0.36, r * 0.26);
+      });
+    }
+  }
+
+  // --- tracking state --------------------------------------------------
+
+  function makeSlot() {
+    const model = new HandModel();
+    scene.add(model.group);
+    return {
+      model: model,
+      pose: new EuroFilter(63),
+      pos: new EuroFilter(2),
+      lastSeen: -Infinity,
+      cx: 0.5,
+      cy: 0.5,
+      leftness: 1,
+      image: null       // latest raw image landmarks, for reading rock/paper/scissors
+    };
+  }
+  const slots = [makeSlot(), makeSlot()];
+  const rawPose = new Float32Array(63);
+  const rawPos = new Float32Array(2);
+
+  // Read-only handle for the headless test harness.
+  window.__handMirror = { slots: slots };
+
+  function usableSlots() { return twoHandsEl.checked ? 2 : 1; }
+
+  // Keep each physical hand on the same 3D hand: match by distance to where
+  // each slot last was, then hand out any free slots by handedness.
+  function assignSlots(dets, now) {
+    const usable = usableSlots();
+    const taken = [false, false];
+    const pairs = [];
+    dets.forEach(function (d, di) {
+      for (let s = 0; s < usable; s++) {
+        if (now - slots[s].lastSeen >= LOST_MS) continue;
+        pairs.push({ di: di, s: s, dist: Math.hypot(d.cx - slots[s].cx, d.cy - slots[s].cy) });
+      }
+    });
+    pairs.sort(function (a, b) { return a.dist - b.dist; });
+    for (const pr of pairs) {
+      if (dets[pr.di].slot !== undefined || taken[pr.s] || pr.dist > MAX_JUMP) continue;
+      dets[pr.di].slot = pr.s;
+      dets[pr.di].fresh = false;
+      taken[pr.s] = true;
+    }
+    for (const d of dets) {
+      if (d.slot !== undefined) continue;
+      let s = usable === 1 ? 0 : (d.leftness >= 0.5 ? 1 : 0);
+      if (taken[s]) s = 1 - s;
+      if (s >= usable || taken[s]) continue;
+      d.slot = s;
+      d.fresh = true;
+      taken[s] = true;
+    }
+  }
+
+  function feedSlot(slot, d, now) {
+    const cutoff = smoothingCutoff();
+    if (d.fresh) {
+      slot.pose.reset();
+      slot.pos.reset();
+      slot.leftness = d.leftness;
+    } else {
+      slot.leftness += (d.leftness - slot.leftness) * 0.2;
+    }
+    // MediaPipe: x right, y down, z away from the camera, unmirrored.
+    // three.js: y up, z toward the camera -- and x flipped so it acts like a mirror.
+    const w = d.world;
+    for (let j = 0; j < 21; j++) {
+      rawPose[j * 3] = -w[j].x * S;
+      rawPose[j * 3 + 1] = -w[j].y * S;
+      rawPose[j * 3 + 2] = -w[j].z * S;
+    }
+    slot.pose.apply(rawPose, now, cutoff);
+    rawPos[0] = (d.cx - 0.5) * FOLLOW_X;
+    rawPos[1] = (0.5 - d.cy) * FOLLOW_Y;
+    slot.pos.apply(rawPos, now, cutoff);
+    slot.cx = d.cx;
+    slot.cy = d.cy;
+    slot.image = d.image;
+    slot.lastSeen = now;
+  }
+
+  // --- tracking fps ------------------------------------------------------
+
+  let fpsCount = 0, fpsT0 = 0;
+  function countFrame(now) {
+    if (!fpsT0) fpsT0 = now;
+    fpsCount++;
+    if (now - fpsT0 >= 1000) {
+      fpsEl.textContent = Math.round(fpsCount * 1000 / (now - fpsT0)) + ' fps tracking';
+      fpsCount = 0;
+      fpsT0 = now;
+    }
+  }
+
+  // --- MediaPipe results -------------------------------------------------
+
+  function drawOverlay(dets) {
+    if (!overlay.width || !overlay.height) return;
+    octx.clearRect(0, 0, overlay.width, overlay.height);
+    if (pip.hidden) return;
+    const lw = Math.max(1, overlay.width / 260);
+    const r = Math.max(2, overlay.width / 170);
+    for (const d of dets) {
+      // The video is mirrored for the viewer, so mirror the landmarks to match.
+      const pts = d.image.map(function (q) { return { x: 1 - q.x, y: q.y, z: q.z }; });
+      if (typeof drawConnectors === 'function' && typeof HAND_CONNECTIONS !== 'undefined') {
+        octx.save();
+        octx.globalAlpha = 0.55;
+        drawConnectors(octx, pts, HAND_CONNECTIONS, { color: '#8b8b96', lineWidth: lw });
+        octx.restore();
+      }
+      octx.fillStyle = '#5eead4';
+      for (const q of pts) {
+        octx.beginPath();
+        octx.arc(q.x * overlay.width, q.y * overlay.height, r, 0, Math.PI * 2);
+        octx.fill();
+      }
+    }
+  }
+
+  function onResults(results) {
+    const now = performance.now();
+    countFrame(now);
+
+    const worlds = results.multiHandWorldLandmarks || [];
+    const images = results.multiHandLandmarks || [];
+    const labels = results.multiHandedness || [];
+    const dets = [];
+    for (let i = 0; i < Math.min(worlds.length, images.length); i++) {
+      if (!worlds[i] || worlds[i].length < 21 || !images[i] || images[i].length < 21) continue;
+      let cx = 0, cy = 0;
+      for (const j of PALM_CENTER) { cx += 1 - images[i][j].x; cy += images[i][j].y; }
+      // The model labels hands as if the image were mirrored. Ours isn't, and
+      // we mirror the 3D hand instead -- so "Left" is exactly the displayed chirality.
+      const h = labels[i] || {};
+      const score = typeof h.score === 'number' ? h.score : 1;
+      const leftness = h.label === 'Left' ? score : h.label === 'Right' ? 1 - score : 0.5;
+      dets.push({ world: worlds[i], image: images[i], cx: cx / PALM_CENTER.length, cy: cy / PALM_CENTER.length, leftness: leftness });
+    }
+
+    assignSlots(dets, now);
+    for (const d of dets) if (d.slot !== undefined) feedSlot(slots[d.slot], d, now);
+    drawOverlay(dets.filter(function (d) { return d.slot !== undefined; }));
+  }
+
+  // --- robot hand ---------------------------------------------------------
+  //
+  // Each finger becomes one servo. The page works out how bent each finger
+  // is, maps that onto the per-finger calibration, and streams
+  // "H,<thumb>,<index>,<middle>,<ring>,<pinky>\n" over USB serial to the
+  // Arduino sketch in robot-hand/robot-hand.ino.
+
+  const ROBOT_NAMES = ['Thumb', 'Index', 'Middle', 'Ring', 'Pinky'];
+  const ROBOT_BAUD = 115200;          // must match BAUD in the sketch
+  const ROBOT_SEND_MS = 33;           // ~30 updates a second; plenty for hobby servos
+  const ROBOT_KEEPALIVE_MS = 500;     // resend now and then even when nothing changed
+  const ROBOT_READY_MS = 4000;        // wait this long for the sketch's banner (boards reset on connect)
+  const ROBOT_TEST_MS = 1500;
+  const CAL_KEY = 'hand-mirror-robot-cal';
+
+  // Fingers: total bend across the three knuckles, in degrees.
+  const FINGER_BEND_OPEN = 25;
+  const FINGER_BEND_CLOSED = 230;
+  // Thumb: how close its tip comes to the pinky knuckle, in palm lengths.
+  const THUMB_REACH_OPEN = 1.05;
+  const THUMB_REACH_CLOSED = 0.45;
+
+  const robot = {
+    port: null,
+    writer: null,
+    reader: null,
+    readLoop: null,
+    readyTimer: null,
+    writing: false,
+    sent: '',
+    lastSend: 0,
+    lastSourceAt: -Infinity,
+    testPose: null,
+    testUntil: 0,
+    curls: new Float32Array(5),
+    angles: [0, 0, 0, 0, 0]
+  };
+  const encoder = new TextEncoder();
+
+  function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
+  function poseDist(pose, a, b) {
+    return Math.hypot(pose[a * 3] - pose[b * 3], pose[a * 3 + 1] - pose[b * 3 + 1], pose[a * 3 + 2] - pose[b * 3 + 2]);
+  }
+
+  // Angle at joint b between bones a->b and b->c, in degrees. 0 = straight.
+  function jointBend(pose, a, b, c) {
+    const x1 = pose[b * 3] - pose[a * 3], y1 = pose[b * 3 + 1] - pose[a * 3 + 1], z1 = pose[b * 3 + 2] - pose[a * 3 + 2];
+    const x2 = pose[c * 3] - pose[b * 3], y2 = pose[c * 3 + 1] - pose[b * 3 + 1], z2 = pose[c * 3 + 2] - pose[b * 3 + 2];
+    const l = Math.hypot(x1, y1, z1) * Math.hypot(x2, y2, z2);
+    if (l < 1e-12) return 0;
+    const cos = (x1 * x2 + y1 * y2 + z1 * z2) / l;
+    return Math.acos(Math.max(-1, Math.min(1, cos))) * 180 / Math.PI;
+  }
+
+  // 0 = straight, 1 = fully curled, per finger (thumb first). Works on the
+  // smoothed 3D pose, so mirroring and scale don't matter.
+  function fingerCurls(pose, out) {
+    const palm = poseDist(pose, 0, 9) || 1;
+    out[0] = clamp01((THUMB_REACH_OPEN - poseDist(pose, 4, 17) / palm) / (THUMB_REACH_OPEN - THUMB_REACH_CLOSED));
+    for (let f = 1; f < 5; f++) {
+      const c = FINGERS[f];
+      const total = jointBend(pose, 0, c[0], c[1]) + jointBend(pose, c[0], c[1], c[2]) + jointBend(pose, c[1], c[2], c[3]);
+      out[f] = clamp01((total - FINGER_BEND_OPEN) / (FINGER_BEND_CLOSED - FINGER_BEND_OPEN));
+    }
+  }
+
+  // Calibration: the servo angle for a straight finger and for a curled one.
+  function defaultCal() {
+    return ROBOT_NAMES.map(function () { return { open: 0, closed: 180 }; });
+  }
+  function clampAngle(v) {
+    const n = Math.round(Number(v));
+    return Number.isFinite(n) ? Math.max(0, Math.min(180, n)) : null;
+  }
+  function loadCal() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(CAL_KEY));
+      if (Array.isArray(saved) && saved.length === 5) {
+        return saved.map(function (c) {
+          const open = clampAngle(c && c.open), closed = clampAngle(c && c.closed);
+          return { open: open === null ? 0 : open, closed: closed === null ? 180 : closed };
+        });
+      }
+    } catch (e) {}
+    return defaultCal();
+  }
+  function saveCal() {
+    try { localStorage.setItem(CAL_KEY, JSON.stringify(cal)); } catch (e) {}
+  }
+  const cal = loadCal();
+
+  // Servo dials, one per finger.
+  const servoViews = ROBOT_NAMES.map(function (name, f) {
+    const card = document.createElement('div');
+    card.className = 'servo';
+    card.innerHTML =
+      '<span class="name">' + name + '</span>' +
+      '<svg viewBox="0 0 64 36" aria-hidden="true">' +
+        '<path class="track" d="M6 32 A26 26 0 0 1 58 32" pathLength="180" />' +
+        '<path class="fill" d="M6 32 A26 26 0 0 1 58 32" pathLength="180" stroke-dasharray="0 360" />' +
+      '</svg>' +
+      '<span class="deg">0&deg;</span>' +
+      '<span class="curl">0% bent</span>' +
+      '<div class="cal">' +
+        '<label>open <input type="number" min="0" max="180" step="1" data-k="open" /></label>' +
+        '<label>closed <input type="number" min="0" max="180" step="1" data-k="closed" /></label>' +
+      '</div>';
+    servosEl.appendChild(card);
+    card.querySelectorAll('input').forEach(function (input) {
+      const k = input.dataset.k;
+      input.value = cal[f][k];
+      input.addEventListener('change', function () {
+        const v = clampAngle(input.value);
+        if (v === null) { input.value = cal[f][k]; return; }
+        cal[f][k] = v;
+        input.value = v;
+        saveCal();
+      });
+    });
+    return {
+      fill: card.querySelector('.fill'),
+      deg: card.querySelector('.deg'),
+      curl: card.querySelector('.curl'),
+      shownAngle: -1,
+      shownCurl: -1
+    };
+  });
+
+  function renderServos() {
+    for (let f = 0; f < 5; f++) {
+      const v = servoViews[f], a = robot.angles[f], c = Math.round(robot.curls[f] * 100);
+      if (a !== v.shownAngle) {
+        v.shownAngle = a;
+        v.deg.textContent = a + '°';
+        v.fill.setAttribute('stroke-dasharray', a + ' 360');   // gap > path length, so the dash never repeats
+      }
+      if (c !== v.shownCurl) {
+        v.shownCurl = c;
+        v.curl.textContent = c + '% bent';
+      }
+    }
+  }
+
+  // Which tracked hand drives the robot. Displayed-left is your right hand
+  // (see onResults), so leftness >= 0.5 means "right hand".
+  function robotSourceSlot(now, usable) {
+    const want = robotSourceEl.value;
+    for (let i = 0; i < usable; i++) {
+      const s = slots[i];
+      if (now - s.lastSeen >= LOST_MS) continue;
+      if (want === 'any' || (want === 'right') === (s.leftness >= 0.5)) return s;
+    }
+    return null;
+  }
+
+  function updateRobot(now, usable) {
+    if (robot.testPose && now < robot.testUntil) {
+      robot.curls.fill(robot.testPose === 'fist' ? 1 : 0);
+    } else if (mode === 'play') {
+      robot.testPose = null;
+      robot.curls.set(game.curls);  // the robot is your opponent: it plays the game's throw
+    } else {
+      robot.testPose = null;
+      const src = robotSourceSlot(now, usable);
+      if (src) {
+        fingerCurls(src.pose.x, robot.curls);
+        robot.lastSourceAt = now;
+      } else if (now - robot.lastSourceAt > IDLE_MS) {
+        robot.curls.fill(0);       // hand gone: relax open, like the 3D hand does
+      }                            // else a brief tracking dropout: hold still
+    }
+    for (let f = 0; f < 5; f++) {
+      robot.angles[f] = Math.round(cal[f].open + (cal[f].closed - cal[f].open) * robot.curls[f]);
+    }
+    renderServos();
+    sendRobot(now);
+  }
+
+  function setRobotStatus(text, kind) {
+    robotStatusEl.textContent = text;
+    robotStatusEl.className = 'robot-status' + (kind ? ' ' + kind : '');
+  }
+
+  function sendRobot(now) {
+    if (!robot.writer || robot.writing) return;
+    if (now - robot.lastSend < ROBOT_SEND_MS) return;
+    const msg = 'H,' + robot.angles.join(',') + '\n';
+    if (msg === robot.sent && now - robot.lastSend < ROBOT_KEEPALIVE_MS) return;
+    robot.writing = true;
+    robot.lastSend = now;
+    robot.writer.write(encoder.encode(msg)).then(function () {
+      robot.writing = false;
+      robot.sent = msg;
+    }, function (err) {
+      robot.writing = false;
+      console.error('Robot write failed', err);
+      disconnectRobot('Lost the connection to the robot.', 'bad');
+    });
+  }
+
+  // Listen for the sketch's READY banner -- proof the right code is on the board.
+  async function readRobot(port) {
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (robot.port === port && port.readable) {
+      const reader = port.readable.getReader();
+      robot.reader = reader;
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          let nl;
+          while ((nl = buf.indexOf('\n')) >= 0) {
+            const text = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (text.indexOf('HAND-MIRROR READY') === 0 && robot.port === port) {
+              clearTimeout(robot.readyTimer);
+              setRobotStatus('Robot ready · streaming', 'ok');
+            }
+          }
+          if (buf.length > 512) buf = '';
+        }
+      } catch (err) {
+        // A framing or overrun error leaves the port usable; the loop reopens the reader.
+      } finally {
+        reader.releaseLock();
+        robot.reader = null;
+      }
+      if (robot.port !== port) break;
+    }
+  }
+
+  async function connectRobot() {
+    let port;
+    try {
+      port = await navigator.serial.requestPort();
+    } catch (err) {
+      // NotFoundError just means the picker was closed without choosing.
+      if (err && err.name !== 'NotFoundError') setRobotStatus('Could not pick a port: ' + err.message, 'bad');
+      return;
+    }
+    try {
+      await port.open({ baudRate: ROBOT_BAUD });
+    } catch (err) {
+      console.error('Serial open failed', err);
+      setRobotStatus('Could not open that port. Close the Arduino Serial Monitor (or anything else using it) and try again.', 'bad');
+      return;
+    }
+    robot.port = port;
+    robot.writer = port.writable.getWriter();
+    robot.sent = '';
+    robot.lastSend = 0;
+    robotConnectBtn.textContent = 'Disconnect';
+    robotConnectBtn.classList.remove('primary');
+    setRobotStatus('Connected · waiting for the robot…', '');
+    robot.readLoop = readRobot(port);
+    robot.readyTimer = setTimeout(function () {
+      if (robot.port === port) {
+        setRobotStatus('Connected, but the board hasn’t answered. Is robot-hand.ino uploaded? Sending anyway.', 'bad');
+      }
+    }, ROBOT_READY_MS);
+  }
+
+  async function disconnectRobot(message, kind) {
+    const port = robot.port;
+    if (!port) return;
+    robot.port = null;
+    clearTimeout(robot.readyTimer);
+    const writer = robot.writer;
+    robot.writer = null;
+    try { if (robot.reader) await robot.reader.cancel(); } catch (e) {}
+    try { await robot.readLoop; } catch (e) {}
+    try { await writer.close(); } catch (e) {}
+    try { writer.releaseLock(); } catch (e) {}
+    try { await port.close(); } catch (e) {}
+    robotConnectBtn.textContent = 'Connect';
+    robotConnectBtn.classList.add('primary');
+    setRobotStatus(message, kind);
+  }
+
+  // --- play mode: rock paper scissors ------------------------------------
+  //
+  // The 3D hand -- and the robot, if one is connected -- plays against you.
+  // It cheats: it waits for "Shoot!", reads your throw the moment the camera
+  // can tell what it is, and throws the move that beats it. It keeps
+  // re-reading for a moment, so switching late only works if you're quick.
+
+  const BEAT_MS = 550;               // one countdown word
+  const WORDS = ['Rock', 'Paper', 'Scissors', 'Shoot!'];
+  const READ_FRAMES = 2;             // the same throw on this many tracking frames counts
+  const ROCK_WAIT_MS = 200;          // everyone pumps a fist on the countdown, so a fist
+                                     // right at "Shoot!" isn't a throw yet
+  const READ_TIMEOUT_MS = 1500;      // nothing clear by then: no round
+  const JUDGE_MS = 450;              // after the robot throws, your throw is final this much later
+  const MORPH_MS = 90;               // how fast the 3D hand changes shape
+  const COUNTER = { rock: 'paper', paper: 'scissors', scissors: 'rock' };
+  const BEATS = { rock: 'scissors', paper: 'rock', scissors: 'paper' };
+  const THROW_LABEL = { rock: 'Rock', paper: 'Paper', scissors: 'Scissors' };
+  // How bent each finger is for each throw, thumb first. Drives the 3D hand and the robot.
+  const THROW_CURLS = { rock: [1, 1, 1, 1, 1], paper: [0, 0, 0, 0, 0], scissors: [0.8, 0, 0, 1, 1] };
+  // Degrees each joint folds at full curl (knuckle, middle, tip; for the thumb: base, middle, tip).
+  const FOLD = [[40, 35, 45], [80, 100, 70], [80, 100, 70], [80, 100, 70], [80, 100, 70]];
+  // Tip and lower knuckle per finger, for reading your throw (thumb first).
+  const THROW_TIPS = [[4, 2], [8, 6], [12, 10], [16, 14], [20, 18]];
+
+  // Each finger hinges toward the palm (the resting palm faces the camera,
+  // +z); the thumb swings across the front of it.
+  const hingeAxes = FINGERS.map(function (chain, f) {
+    const a = REST[chain[0]], b = REST[chain[1]];
+    const dir = new THREE.Vector3(b[0] - a[0], b[1] - a[1], b[2] - a[2]).normalize();
+    const toward = f === 0 ? new THREE.Vector3(0.9, 0.1, 1).normalize() : new THREE.Vector3(0, 0, 1);
+    return new THREE.Vector3().crossVectors(dir, toward).normalize();
+  });
+
+  // Fold the resting hand into a gesture. Returns a pose like slot.pose.x.
+  function poseFromCurls(curls) {
+    const pts = REST.map(function (p) { return new THREE.Vector3(p[0], p[1] - 0.02, p[2]); });
+    const q = new THREE.Quaternion();
+    FINGERS.forEach(function (chain, f) {
+      for (let k = 0; k < 3; k++) {
+        q.setFromAxisAngle(hingeAxes[f], FOLD[f][k] * curls[f] * Math.PI / 180);
+        const pivot = pts[chain[k]];
+        for (let m = k + 1; m < 4; m++) pts[chain[m]].sub(pivot).applyQuaternion(q).add(pivot);
+      }
+    });
+    const out = new Float32Array(63);
+    pts.forEach(function (p, i) {
+      out[i * 3] = p.x * S;
+      out[i * 3 + 1] = p.y * S;
+      out[i * 3 + 2] = p.z * S;
+    });
+    return out;
+  }
+  const THROW_POSES = {
+    rock: poseFromCurls(THROW_CURLS.rock),
+    paper: poseFromCurls(THROW_CURLS.paper),
+    scissors: poseFromCurls(THROW_CURLS.scissors)
+  };
+
+  // Same rule as ~/rps-vs-ai: a finger is out when its tip is farther from the
+  // wrist than its lower knuckle, on the camera image. (The 3D landmarks were
+  // tested too, but they misread a side-on fist.) The thumb's test is shaky --
+  // it wraps over a fist and still reads "out" -- so it only has to agree for paper.
+  function classifyThrow(img, aspect) {
+    const w = img[0];
+    const out = THROW_TIPS.map(function (tp) {
+      const t = img[tp[0]], p = img[tp[1]];
+      return Math.hypot((t.x - w.x) * aspect, t.y - w.y) > Math.hypot((p.x - w.x) * aspect, p.y - w.y);
+    });
+    if (!out[1] && !out[2] && !out[3] && !out[4]) return 'rock';
+    if (out[1] && out[2] && out[3] && out[4]) return out[0] ? 'paper' : null;
+    if (out[1] && out[2] && !out[3] && !out[4]) return 'scissors';
+    return null;
+  }
+
+  let mode = 'mirror';
+  const game = {
+    phase: 'idle',             // idle | countdown | reading | judging | done
+    t0: 0,
+    shootAt: 0,
+    lastFrame: -1,             // the tracking frame last read
+    streakThrow: null,
+    streak: 0,
+    streakStart: 0,
+    you: null,
+    robot: null,
+    reactMs: 0,
+    judgeAt: 0,
+    pose: new Float32Array(THROW_POSES.paper),
+    from: new Float32Array(THROW_POSES.paper),
+    to: THROW_POSES.paper,
+    morphT0: -Infinity,
+    curls: new Float32Array(5),
+    score: { robot: 0, you: 0, ties: 0 }
+  };
+  window.__handMirror.game = game;
+  window.__handMirror.throwPoses = THROW_POSES;
+
+  function setRobotThrow(name, now) {
+    game.from.set(game.pose);
+    game.to = THROW_POSES[name];
+    game.morphT0 = now;
+    game.curls.set(THROW_CURLS[name]);
+    game.robot = name;
+  }
+
+  let shownWord = null, shownNote = null, shownKind = null, shownSeeing = null;
+  function setWord(word, note, kind) {
+    if (word !== shownWord) { shownWord = word; gameWordEl.textContent = word; }
+    if (note !== shownNote) { shownNote = note; gameNoteEl.textContent = note; }
+    if (kind !== shownKind) { shownKind = kind; gameWordEl.className = 'word' + (kind ? ' ' + kind : ''); }
+  }
+  function setSeeing(text) {
+    if (text !== shownSeeing) { shownSeeing = text; seeingEl.textContent = text; }
+  }
+  function renderScore() {
+    scoreRobotEl.textContent = String(game.score.robot);
+    scoreYouEl.textContent = String(game.score.you);
+    scoreTiesEl.textContent = String(game.score.ties);
+  }
+
+  function readyText() {
+    setWord('Ready?', 'Press Play (or Space), then throw on “Shoot!”', '');
+  }
+
+  function setMode(next) {
+    mode = next;
+    modeButtons.forEach(function (b) { b.classList.toggle('on', b.dataset.mode === next); });
+    const play = next === 'play';
+    gameEl.hidden = !play;
+    playBtn.hidden = !play;
+    resetScoreBtn.hidden = !play;
+    game.phase = 'idle';
+    setRobotThrow('paper', performance.now());
+    game.from.set(THROW_POSES.paper);
+    playBtn.textContent = 'Play';
+    readyText();
+  }
+
+  function startRound() {
+    if (mode !== 'play' || game.phase === 'countdown' || game.phase === 'reading' || game.phase === 'judging') return;
+    game.phase = 'countdown';
+    game.t0 = performance.now();
+    game.you = null;
+    setRobotThrow('rock', game.t0);
+    playBtn.disabled = true;
+  }
+
+  // Your hand: whichever tracked hand the camera saw most recently.
+  function yourHand(now) {
+    let best = null;
+    for (let i = 0; i < usableSlots(); i++) {
+      const s = slots[i];
+      if (s.image && now - s.lastSeen < LOST_MS && (!best || s.lastSeen > best.lastSeen)) best = s;
+    }
+    return best;
+  }
+
+  function finishRound(kind, word, note) {
+    game.phase = 'done';
+    setWord(word, note, kind);
+    playBtn.disabled = false;
+    playBtn.textContent = 'Play again';
+  }
+
+  // Advance the game one frame. Returns how far to dip the fist (the countdown pump).
+  function updateGame(now) {
+    const hand = yourHand(now);
+    let seen = null, fresh = false;
+    if (hand) {
+      seen = classifyThrow(hand.image, overlay.width && overlay.height ? overlay.width / overlay.height : 4 / 3);
+      fresh = hand.lastSeen !== game.lastFrame;
+      game.lastFrame = hand.lastSeen;
+    }
+    setSeeing(!hand ? 'no hand' : seen ? THROW_LABEL[seen] : 'no clear throw');
+
+    let bob = 0;
+    if (game.phase === 'countdown') {
+      const beat = Math.floor((now - game.t0) / BEAT_MS);
+      if (beat >= WORDS.length - 1) {
+        game.phase = 'reading';
+        game.shootAt = now;
+        game.streak = 0;
+        game.streakThrow = null;
+        setWord(WORDS[WORDS.length - 1], '', '');
+      } else {
+        setWord(WORDS[beat], '', '');
+        const t = ((now - game.t0) % BEAT_MS) / BEAT_MS;
+        bob = -0.45 * Math.sin(Math.min(1, t * 2) * Math.PI);
+      }
+    }
+
+    if ((game.phase === 'reading' || game.phase === 'judging') && fresh) {
+      if (seen && seen === game.streakThrow) {
+        game.streak++;
+      } else {
+        game.streakThrow = seen;
+        game.streak = seen ? 1 : 0;
+        game.streakStart = now;
+      }
+      const sure = game.streak >= READ_FRAMES && (seen !== 'rock' || now - game.shootAt >= ROCK_WAIT_MS);
+      if (sure && seen !== game.you) {
+        if (game.phase === 'reading') {
+          game.reactMs = now - Math.max(game.streakStart, game.shootAt);
+          game.judgeAt = now + JUDGE_MS;
+          game.phase = 'judging';
+        }
+        game.you = seen;
+        setRobotThrow(COUNTER[seen], now);
+      }
+    }
+
+    if (game.phase === 'reading' && now - game.shootAt > READ_TIMEOUT_MS) {
+      finishRound('', 'No throw seen', 'Keep your hand in view and throw rock, paper or scissors on “Shoot!”');
+    } else if (game.phase === 'judging' && now >= game.judgeAt) {
+      // Your final throw is what the camera sees right now, even if it changed too
+      // late for the robot to answer -- that's the only way to beat it.
+      const you = seen || game.you, bot = game.robot;
+      const ms = Math.round(game.reactMs) + ' ms';
+      if (you === bot) {
+        game.score.ties++;
+        finishRound('tie', 'Tie', 'You both threw ' + THROW_LABEL[you] + '.');
+      } else if (BEATS[bot] === you) {
+        game.score.robot++;
+        finishRound('robot', 'Robot wins', 'It saw ' + THROW_LABEL[you] + ' and threw ' + THROW_LABEL[bot] + ' — ' + ms + ' after it could tell.');
+      } else {
+        game.score.you++;
+        finishRound('you', 'You win!', THROW_LABEL[you] + ' beats ' + THROW_LABEL[bot] + '. You switched faster than it could read.');
+      }
+      renderScore();
+    }
+
+    const k = Math.min(1, (now - game.morphT0) / MORPH_MS);
+    for (let i = 0; i < 63; i++) game.pose[i] = game.from[i] + (game.to[i] - game.from[i]) * k;
+    return bob;
+  }
+
+  // --- render loop -------------------------------------------------------
+
+  let lastStatus = '';
+  function setStatus(tracked) {
+    if (fatal) return;
+    let text;
+    if (!gotResults) text = 'Starting';
+    else if (tracked === 0) text = 'No hand';
+    else text = 'Tracking ' + tracked + (tracked === 1 ? ' hand' : ' hands');
+    if (text === lastStatus) return;
+    lastStatus = text;
+    statusNow.textContent = text;
+    handDot.className = 'dot' + (tracked ? ' on' : '');
+  }
+
+  function frame() {
+    requestAnimationFrame(frame);
+    pump();
+
+    const now = performance.now();
+    const usable = usableSlots();
+    let tracked = 0, lastAny = -Infinity;
+    slots.forEach(function (slot, i) {
+      const live = i < usable && now - slot.lastSeen < LOST_MS;
+      if (i < usable) lastAny = Math.max(lastAny, slot.lastSeen);
+      if (live) tracked++;
+      if (live && mode === 'mirror') {
+        const follow = followEl.checked;
+        slot.model.group.rotation.set(0, 0, 0);
+        slot.model.update(slot.pose.x, follow ? slot.pos.x[0] : 0, follow ? slot.pos.x[1] : 0, slot.leftness >= 0.5);
+      }
+      slot.model.group.visible = live && mode === 'mirror';
+    });
+
+    if (mode === 'play') {
+      // The 3D hand is your opponent; your own hand stays in the camera view.
+      const bob = updateGame(now);
+      const m = slots[0].model;
+      m.group.rotation.set(0, 0, 0);
+      m.update(game.pose, 0, bob, true);
+      m.group.visible = true;
+      waitBadge.hidden = true;
+    } else {
+      // Nobody in frame: park a resting hand in the middle and let it sway.
+      const idle = tracked === 0 && now - lastAny > IDLE_MS;
+      if (idle) {
+        const m = slots[0].model;
+        m.update(REST_POSE, 0, 0, true);
+        m.group.rotation.set(0.15 * Math.sin(now / 2400), 0.5 * Math.sin(now / 3100), 0);
+        m.group.visible = true;
+      }
+      waitBadge.hidden = !(idle && gotResults && !fatal);
+    }
+    setStatus(tracked);
+    updateRobot(now, usable);
+
+    controls.update();
+    renderer.render(scene, camera);
+  }
+
+  function resize() {
+    const w = stage.clientWidth, h = stage.clientHeight;
+    if (!w || !h) return;
+    renderer.setSize(w, h, false);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+  }
+
+  // --- camera + MediaPipe (same startup as the other hand apps) -----------
+
+  function sizeOverlay() {
+    const w = video.videoWidth, h = video.videoHeight;
+    if (!w || !h) return;
+    if (overlay.width !== w || overlay.height !== h) {
+      overlay.width = w;
+      overlay.height = h;
+      pip.style.aspectRatio = w + ' / ' + h;
+    }
+  }
+
+  function cameraErrorText(err) {
+    const name = err && err.name;
+    if (err && err.message === 'video-timeout') {
+      return 'The camera opened but never delivered any video. Close any other app that may be using it, then reload.';
+    }
+    if (name === 'NotAllowedError' || name === 'SecurityError') {
+      return 'Camera permission was denied. Allow camera access for this page in your browser settings, then reload.';
+    }
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      return 'No camera was found on this device.';
+    }
+    if (name === 'NotReadableError' || name === 'TrackStartError') {
+      return 'The camera is already in use by another application. Close it and reload.';
+    }
+    if (name === 'OverconstrainedError') {
+      return 'No camera matches the requested video settings.';
+    }
+    return 'Could not start the camera' + (err && err.message ? ': ' + err.message : '.');
+  }
+
+  // A camera can open and then never deliver a frame, so bound the wait.
+  function waitForVideoReady() {
+    return new Promise(function (resolve, reject) {
+      if (video.videoWidth) return resolve();
+      let settled = false, waited = 0, timer = null;
+      function stop() {
+        if (timer) clearInterval(timer);
+        video.removeEventListener('loadedmetadata', ready);
+      }
+      function ready() {
+        if (settled) return;
+        settled = true;
+        stop();
+        resolve();
+      }
+      video.addEventListener('loadedmetadata', ready);
+      timer = setInterval(function () {
+        waited += 150;
+        if (video.videoWidth) return ready();
+        if (waited >= VIDEO_TIMEOUT_MS && !settled) {
+          settled = true;
+          stop();
+          reject(new Error('video-timeout'));
+        }
+      }, 150);
+    });
+  }
+
+  function startCamera() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      return Promise.reject(new Error('insecure-context'));
+    }
+    return navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false
+    }).then(function (s) {
+      stream = s;
+      video.srcObject = s;
+      // Ask to play before waiting: some browsers won't decode a stream for an
+      // element that was never asked to play, so metadata would never arrive.
+      const playing = video.play();
+      if (playing && playing.catch) playing.catch(function () {});
+      return waitForVideoReady();
+    }).then(sizeOverlay);
+  }
+
+  function pump() {
+    if (fatal || busy || !hands) return;
+    if (video.readyState < 2) return;
+    sizeOverlay();
+    busy = true;
+    hands.send({ image: video })
+      .catch(function (err) { console.error('MediaPipe frame failed', err); })
+      .then(function () { busy = false; });
+  }
+
+  // --- wiring --------------------------------------------------------------
+
+  styleButtons.forEach(function (b) {
+    b.addEventListener('click', function () { applyStyle(b.dataset.style); });
+  });
+  twoHandsEl.addEventListener('change', function () {
+    if (hands) hands.setOptions({ maxNumHands: usableSlots() });
+  });
+  showCamEl.addEventListener('change', function () { pip.hidden = !showCamEl.checked; });
+  resetViewBtn.addEventListener('click', function () { controls.reset(); });
+
+  function testRobot(pose) {
+    robot.testPose = pose;
+    robot.testUntil = performance.now() + ROBOT_TEST_MS;
+  }
+  testOpenBtn.addEventListener('click', function () { testRobot('open'); });
+  testFistBtn.addEventListener('click', function () { testRobot('fist'); });
+
+  // Drop focus after these clicks, so Space starts a round instead of re-pressing the button.
+  modeButtons.forEach(function (b) {
+    b.addEventListener('click', function () {
+      b.blur();
+      if (b.dataset.mode !== mode) setMode(b.dataset.mode);
+    });
+  });
+  playBtn.addEventListener('click', function () {
+    playBtn.blur();
+    startRound();
+  });
+  resetScoreBtn.addEventListener('click', function () {
+    game.score.robot = game.score.you = game.score.ties = 0;
+    renderScore();
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.code !== 'Space' || mode !== 'play' || e.repeat) return;
+    const tag = e.target && e.target.tagName;
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA' || tag === 'BUTTON') return;
+    e.preventDefault();      // don't scroll the page
+    startRound();
+  });
+  readyText();
+
+  if ('serial' in navigator) {
+    robotConnectBtn.addEventListener('click', function () {
+      if (robot.port) disconnectRobot('Disconnected · preview only', '');
+      else connectRobot();
+    });
+    navigator.serial.addEventListener('disconnect', function (e) {
+      if (e.target === robot.port) disconnectRobot('Robot unplugged · preview only', 'bad');
+    });
+  } else {
+    robotConnectBtn.disabled = true;
+    setRobotStatus('Preview only · this browser can’t talk to USB devices (use Chrome)', '');
+  }
+  window.addEventListener('beforeunload', function () {
+    if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+  });
+  new ResizeObserver(resize).observe(stage);
+
+  applyStyle('skin');
+  resize();
+  requestAnimationFrame(frame);
+
+  // --- start tracking --------------------------------------------------------
+
+  if (window.__mpFailed || typeof Hands === 'undefined') {
+    failHard('MediaPipe failed to load',
+      'The hand-tracking library could not be fetched from the CDN. Check your network connection (or any content blocker) and reload.');
+    return;
+  }
+
+  if (!window.isSecureContext) {
+    failHard('Insecure context',
+      'Camera access requires a secure context. Serve this file over <code>https</code> or from <code>localhost</code> — for example <code>python3 -m http.server</code>, then open <code>http://localhost:8000</code>.');
+    return;
+  }
+
+  showMessage('Starting up', 'Requesting camera access…');
+
+  startCamera().then(function () {
+    showMessage('Loading hand tracking', 'Fetching the MediaPipe model…');
+
+    hands = new Hands({ locateFile: function (file) { return CDN + file; } });
+    hands.setOptions({
+      maxNumHands: usableSlots(),
+      modelComplexity: 1,          // the full model gives much better 3D (world) landmarks
+      minDetectionConfidence: 0.6,
+      minTrackingConfidence: 0.6
+    });
+    hands.onResults(function (results) {
+      if (fatal) return;
+      if (!gotResults) {
+        gotResults = true;
+        stageMsg.hidden = true;
+      }
+      onResults(results);
+    });
+
+    // The model is fetched lazily on the first frame -- about 9 MB, so a thin
+    // connection can take a while. Say so rather than looking hung.
+    later(function () {
+      if (!gotResults && !fatal) {
+        showMessage('Loading hand tracking',
+          'Still downloading the model (about 9 MB). This happens only on the first load; ' +
+          'the browser caches it afterwards.');
+      }
+    }, MODEL_SLOW_MS);
+
+    later(function () {
+      if (!gotResults && !fatal) {
+        failHard('Hand tracking did not start',
+          'The MediaPipe model files could not be loaded from the CDN. Check your network connection and reload.');
+      }
+    }, MODEL_TIMEOUT_MS);
+  }).catch(function (err) {
+    if (err && err.message === 'insecure-context') {
+      failHard('Camera unavailable',
+        'This browser will not expose the camera here. Serve the page over <code>https</code> or from <code>localhost</code> — for example <code>python3 -m http.server</code>, then open <code>http://localhost:8000</code>.');
+    } else {
+      failHard('Camera unavailable', cameraErrorText(err));
+    }
+  });
+}
+
+main();
+</script>
+</body>
+</html>
